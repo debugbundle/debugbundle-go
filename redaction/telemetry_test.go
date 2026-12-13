@@ -145,6 +145,12 @@ func TestTelemetryAdversarialInputs(t *testing.T) {
 }
 
 func TestProtocolIdentityValuesAreChecked(t *testing.T) {
+	if SafeEventIdentity(map[string]any{"correlation": map[string]any{"trace_id": "dbundle_sec_SYNTHETIC_SECRET"}}, nil) {
+		t.Fatal("security source credential accepted as an identity")
+	}
+	if SafeEventIdentity(map[string]any{"sdk_version": "referenceKey=2222222222222222222222222222222222222222222222222222222222222222"}, nil) {
+		t.Fatal("referenceKey accepted as an identity")
+	}
 	if !SafeEventIdentity(map[string]any{"correlation": map[string]any{"session_id": "session-123"}}, nil) {
 		t.Fatal("safe identity lost")
 	}

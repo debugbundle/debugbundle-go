@@ -18,6 +18,7 @@ var DefaultSensitiveFields = []string{
 	"access_token",
 	"refresh_token",
 	"private_key",
+	"reference_key",
 	"passwd",
 	"card_number",
 	"cvv",

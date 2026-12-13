@@ -20,7 +20,7 @@ var ErrTelemetryBudget = errors.New("budget_exceeded")
 
 var telemetryHeaders = regexp.MustCompile(`(?i)\b(Authorization|Proxy-Authorization|Cookie|Set-Cookie)\s*:\s*[^\r\n]*`)
 var telemetryBearer = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{6,}`)
-var telemetryToken = regexp.MustCompile(`\bdbundle_(?:proj|mem|probe|agent|invite|org_invite|org_transfer)_[A-Za-z0-9_-]+\b`)
+var telemetryToken = regexp.MustCompile(`\bdbundle_(?:proj|mem|sec|probe|agent|invite|org_invite|org_transfer)_[A-Za-z0-9_-]+\b`)
 var telemetryPem = regexp.MustCompile(`(?i)-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----`)
 var telemetryPemStart = regexp.MustCompile(`(?i)-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----`)
 var telemetryUrl = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"']+`)
@@ -70,7 +70,7 @@ func ProtectTelemetryWithOptions(value any, options TelemetryOptions) (protected
 	extra := make([]*regexp.Regexp, 0, len(options.AdditionalFields))
 	exactPatterns := make([]*regexp.Regexp, 0, len(options.ExactFields))
 	labels := append([]string{}, DefaultSensitiveFields...)
-	labels = append(labels, "client_secret", "x_api_key", "accessToken", "refreshToken", "privateKey", "clientSecret")
+	labels = append(labels, "client_secret", "x_api_key", "accessToken", "refreshToken", "privateKey", "referenceKey", "clientSecret")
 	for _, field := range DefaultSensitiveFields {
 		fields[canonicalKey(field)] = struct{}{}
 	}

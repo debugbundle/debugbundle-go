@@ -469,3 +469,13 @@ throwing hooks retain the established protected-original fallback.
 ### Internal SDK diagnostics
 
 Internal diagnostics remain local in the existing `Diagnostics() []string` snapshot, capped at 100 fixed SDK codes. Configuration failures record `remote_config_failed` without invoking application error renderers or retaining raw error text. No separate maintainer-reporting request is made; normal configured ingestion and configuration discovery are unchanged.
+
+## Server security decisions
+
+[Application Security](https://debugbundle.com/docs/application-security/) checks eligible request events automatically and routes qualifying medium, high, and critical findings through your existing project alert rules. This requires no new SDK call or source secret. To add backend decisions, check that your installed SDK provides the security helper below and create a server source under **Project → Security**. For identity-free framework decisions or anonymous failed sign-ins only, use `debugbundle.SecurityFramework()`.
+
+Use `FrameworkDecision(action)` on the server security helper for a final `sign_in_failed`, `access_denied`, `account_locked` or `csrf_rejected` decision without an identity. Report each decision once. Do not infer identity or lockouts from an HTTP status.
+
+Create a server encoder with `debugbundle.Security(referenceKeyHex, version, tenant)`. Use an independent random 32-byte key encoded as lowercase hex, a positive integer version and a tenant namespace. Its methods `SignInFailed(accountRef)`, `AccessDenied(actorRef, action)` and `CredentialRevokedUse(credentialRef)` return a single-event JSON request body for a trusted background queue. Skip an absent or empty result. The encoder performs no network I/O. Have your worker POST the unchanged body to the HTTPS API path `/v1/security/events` with the separate source bearer secret from **Project → Security**. Check every indexed receipt, including on HTTP 202. Preserve the body and event ID on a bounded retry.
+
+Use only opaque internal record IDs after an authoritative backend decision. Supported privileged actions are `data_export`, `role_change` and `api_key_create`. Never pass a credential, submitted username, email or IP address. A revoked credential must already have been recognised by the verifier. Instrument each decision once.
