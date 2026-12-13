@@ -151,6 +151,9 @@ func TestProtocolIdentityValuesAreChecked(t *testing.T) {
 	if SafeEventIdentity(map[string]any{"sdk_version": "referenceKey=2222222222222222222222222222222222222222222222222222222222222222"}, nil) {
 		t.Fatal("referenceKey accepted as an identity")
 	}
+	if SafeEventIdentity(map[string]any{"sdk_version": "reference_key=SYNTHETIC_SECRET"}, nil) {
+		t.Fatal("reference_key accepted as an identity")
+	}
 	if !SafeEventIdentity(map[string]any{"correlation": map[string]any{"session_id": "session-123"}}, nil) {
 		t.Fatal("safe identity lost")
 	}
