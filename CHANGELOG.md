@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+## [3.4.1] - 2026-12-25
+
+- Simplify sensitive-key guard in `redaction/telemetry.go` to satisfy `staticcheck` QF1001 (`golangci-lint`).
+
 ## [3.4.0] - 2026-12-25
 
 - Expand telemetry privacy redaction to cover connection strings, provider tokens, PEM private keys, valid US SSNs, and acronym/camelCase/multi-segment sensitive keys, redacting before enforcing the 256 KiB output budget.
