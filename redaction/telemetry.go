@@ -413,7 +413,7 @@ func (work *telemetryWork) scrubAssignments(input string) string {
 		}
 		lhs := input[absKeyStart:absKeyEnd]
 		rawVal := input[absSepEnd:absMatchEnd]
-		if isAlreadyRedactedValue(rawVal) || !(work.sensitiveKey(lhs) || work.exactSensitiveKey(lhs)) {
+		if isAlreadyRedactedValue(rawVal) || (!work.sensitiveKey(lhs) && !work.exactSensitiveKey(lhs)) {
 			offset = absSepEnd
 			continue
 		}
