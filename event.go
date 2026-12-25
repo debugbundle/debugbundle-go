@@ -51,6 +51,7 @@ func buildRuntimeFacts() map[string]any {
 	runtime.ReadMemStats(&memory)
 	cwd, _ := os.Getwd()
 	hostname, _ := os.Hostname()
+	goroutineCount := runtime.NumGoroutine()
 	facts := map[string]any{
 		"version":    runtime.Version(),
 		"platform":   runtime.GOOS,
@@ -65,7 +66,8 @@ func buildRuntimeFacts() map[string]any {
 			"peak":       memory.Sys,
 		},
 		"framework_extras": map[string]any{
-			"goroutines": runtime.NumGoroutine(),
+			"goroutines":      goroutineCount,
+			"goroutine_count": goroutineCount,
 		},
 	}
 	if cwd != "" {

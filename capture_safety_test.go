@@ -522,14 +522,66 @@ func TestHeldSenderHasOneInFlightBatchAndCannotGrowTheQueue(t *testing.T) {
 func TestSuppressionStateHasFiniteCardinalityAndOneOverflowAggregate(t *testing.T) {
 	tracker := newSuppressionTracker()
 	now := time.Now().UTC()
+	// First fingerprint accumulates suppressed events, then gets evicted via LRU.
+	for repeat := 0; repeat < 6; repeat++ {
+		tracker.ShouldCapture("evicted-noisy", now)
+	}
 	for index := 0; index < 5_000; index++ {
-		tracker.ShouldCapture(fmt.Sprintf("unique:%d", index), now)
+		if !tracker.ShouldCapture(fmt.Sprintf("unique:%d", index), now) {
+			t.Fatalf("expected new distinct fingerprint unique:%d to be admitted via LRU eviction", index)
+		}
 	}
 	if len(tracker.states) > 2_048 {
 		t.Fatalf("suppression retained %d unique fingerprints", len(tracker.states))
 	}
 	aggregates := tracker.PendingAggregates(now)
-	if len(aggregates) != 1 || aggregates[0].Suppressed != 5_000-2_048 {
-		t.Fatalf("expected one bounded overflow report, got %#v", aggregates)
+	if len(aggregates) != 1 || aggregates[0].Fingerprint != "sdk:suppression-state-pressure" || aggregates[0].Suppressed != 3 {
+		t.Fatalf("expected one bounded overflow report for evicted suppressed counts, got %#v", aggregates)
+	}
+}
+
+func TestSuppressionTrackerLRUEvictionOrderAndLoopMemoryCap(t *testing.T) {
+	tracker := newSuppressionTrackerWithLimit(3)
+	start := time.Now().UTC()
+
+	if !tracker.ShouldCapture("fp-a", start) || !tracker.ShouldCapture("fp-b", start) || !tracker.ShouldCapture("fp-c", start) {
+		t.Fatal("expected initial distinct fingerprints to be captured")
+	}
+	// Touch fp-a so fp-b becomes the least-recently-seen entry.
+	if !tracker.ShouldCapture("fp-a", start.Add(time.Millisecond)) {
+		t.Fatal("expected second fp-a capture")
+	}
+	if !tracker.ShouldCapture("fp-d", start.Add(2*time.Millisecond)) {
+		t.Fatal("expected fp-d to be admitted by evicting LRU fp-b")
+	}
+	if _, hasB := tracker.states["fp-b"]; hasB {
+		t.Fatal("expected least-recently-seen fp-b to be evicted")
+	}
+	if _, hasA := tracker.states["fp-a"]; !hasA {
+		t.Fatal("expected recently touched fp-a to stay retained")
+	}
+
+	// Drive a tight loop storm and verify recentSeen stays strictly bounded once loopMode activates.
+	storm := newSuppressionTracker()
+	for index := 0; index < 1_000; index++ {
+		storm.ShouldCapture("storm", start.Add(time.Duration(index)*time.Microsecond))
+	}
+	state := storm.states["storm"]
+	if state == nil || !state.loopMode {
+		t.Fatalf("expected loopMode to activate under storm, got %#v", state)
+	}
+	if len(state.recentSeen) > loopThreshold+1 {
+		t.Fatalf("expected recentSeen to remain bounded under loop storm, got len=%d", len(state.recentSeen))
+	}
+	if len(state.recentSeen) != 0 {
+		t.Fatalf("expected recentSeen to be released once loopMode activates, got len=%d", len(state.recentSeen))
+	}
+
+	// Silence past resetAfterSilence clears loopMode and allows fresh captures again.
+	if !storm.ShouldCapture("storm", start.Add(resetAfterSilence+time.Second)) {
+		t.Fatal("expected storm fingerprint to reset after silence window")
+	}
+	if storm.states["storm"].loopMode {
+		t.Fatal("expected loopMode to clear after silence window")
 	}
 }

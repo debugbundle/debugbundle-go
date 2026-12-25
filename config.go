@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	Version              = "3.3.0"
+	Version              = "3.4.0"
 	defaultEndpoint      = "https://api.debugbundle.com/v1/events"
 	defaultLocalDir      = ".debugbundle/local/events"
 	defaultSpoolDir      = ".debugbundle/local/browser-relay-spool"

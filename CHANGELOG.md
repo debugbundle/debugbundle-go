@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-25
+
+- Expand telemetry privacy redaction to cover connection strings, provider tokens, PEM private keys, valid US SSNs, and acronym/camelCase/multi-segment sensitive keys, redacting before enforcing the 256 KiB output budget.
+- Attach goroutine count on exception captures, bound suppression tracker memory with LRU eviction, and delegate `Unwrap()`, `Flush()`, and `Hijack()` on the HTTP status recorder.
+
 ## [3.3.0] - 2026-12-13
 
 - Add server-side security decisions with an identity-free mode. Redact security source secrets and reference keys in telemetry.

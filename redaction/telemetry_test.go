@@ -294,3 +294,80 @@ func TestExactFieldsBoundsBoundariesAndIdentityChecks(t *testing.T) {
 		t.Fatal("exact key assignment in identity must be rejected")
 	}
 }
+
+func TestTelemetryRedactsBeforeEnforcing256KiBOutputLimit(t *testing.T) {
+	// Raw Go string is ~60 KiB (within pre-scan guard), but JSON escaping expands \x00 6x to ~360 KiB (> 256 KiB).
+	// Visiting and redacting before enforcing the 256 KiB reject check retains the safe sanitized payload.
+	escapedSecret := strings.Repeat("\x00", 60*1024)
+	result, err := ProtectTelemetry(map[string]any{
+		"password": escapedSecret,
+		"route":    "/checkout",
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected payload that fits after redaction to succeed, got error: %v", err)
+	}
+	fields := result.(map[string]any)
+	if fields["password"] != redactedMarker || fields["route"] != "/checkout" {
+		t.Fatalf("unexpected sanitized output: %#v", fields)
+	}
+
+	// Payloads that STILL exceed 256 KiB after redaction (or violate pre-scan guards) must fail closed.
+	oversizedSafe := map[string]any{}
+	for index := 0; index < 20; index++ {
+		oversizedSafe[string(rune('a'+index))] = strings.Repeat("\x00", 4*1024)
+	}
+	if _, err := ProtectTelemetry(oversizedSafe, nil); !errors.Is(err, ErrTelemetryBudget) {
+		t.Fatalf("expected post-redaction >256 KiB payload to fail with budget error, got: %v", err)
+	}
+}
+
+func TestConnectionStringsProviderTokensPEMAndSSNRedaction(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "connection_strings",
+			input: "pg=postgres://admin:SYNTHETIC@db.internal:5432/app?sslmode=require rd=redis://:SYNTHETIC@cache.internal:6379/0 mg=mongodb+srv://u:SYNTHETIC@cluster.internal/db my=mysql://root:SYNTHETIC@mysql.internal:3306/app mq=amqp://guest:SYNTHETIC@rabbit.internal:5672/%2f",
+			want:  "pg=postgres://REDACTED@db.internal:5432/app?sslmode=require rd=redis://REDACTED@cache.internal:6379/0 mg=mongodb+srv://REDACTED@cluster.internal/db my=mysql://REDACTED@mysql.internal:3306/app mq=amqp://REDACTED@rabbit.internal:5672/%2f",
+		},
+		{
+			name:  "debugbundle_and_provider_tokens",
+			input: "w=dbundle_whsec_SYNTHETIC_SECRET a=dbundle_asec_SYNTHETIC_SECRET aws=AKIAIOSFODNN7EXAMPLE gh=" + "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz sl=" + "xoxb-" + "1234567890-abcdef st=" + "sk_live_" + "1234567890abcdef",
+			want:  "w=[REDACTED] a=[REDACTED] aws=[REDACTED] gh=[REDACTED] sl=[REDACTED] st=[REDACTED]",
+		},
+		{
+			name:  "pem_rsa_private_key",
+			input: "-----BEGIN " + "RSA PRIVATE KEY-----\nSYNTHETIC_KEY_BODY\n-----END RSA PRIVATE KEY-----",
+			want:  "[REDACTED]",
+		},
+		{
+			name:  "valid_and_invalid_us_ssn",
+			input: "id 123-45-6789; invalid 000-12-3456, 666-12-3456, 900-12-3456, 123-00-4567, 123-45-0000, slug-123-45-6789",
+			want:  "id [REDACTED]; invalid 000-12-3456, 666-12-3456, 900-12-3456, 123-00-4567, 123-45-0000, slug-123-45-6789",
+		},
+		{
+			name:  "compound_assignments",
+			input: "user_password=SYNTHETIC_SECRET DBPassword=SYNTHETIC_SECRET JWTToken=SYNTHETIC_SECRET HTTPAuthorization=SYNTHETIC_SECRET SSLPrivateKey=SYNTHETIC_SECRET",
+			want:  "user_password=[REDACTED] DBPassword=[REDACTED] JWTToken=[REDACTED] HTTPAuthorization=[REDACTED] SSLPrivateKey=[REDACTED]",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := ProtectTelemetry(map[string]any{"message": tc.input}, nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			got := result.(map[string]any)["message"].(string)
+			if got != tc.want {
+				t.Fatalf("mismatch:\n got: %s\nwant: %s", got, tc.want)
+			}
+			second, err := ProtectTelemetry(result, nil)
+			if err != nil || second.(map[string]any)["message"].(string) != got {
+				t.Fatalf("not idempotent: %v, %#v", err, second)
+			}
+		})
+	}
+}

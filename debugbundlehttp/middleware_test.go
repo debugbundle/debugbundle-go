@@ -1,8 +1,12 @@
 package debugbundlehttp
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -71,5 +75,91 @@ func TestMiddlewareCanRecoverPanics(t *testing.T) {
 	}
 	if len(recorder.requests) != 1 || len(recorder.requests[0].Events) != 2 {
 		t.Fatalf("expected panic and request events, got %#v", recorder.requests)
+	}
+}
+
+type minimalResponseWriter struct {
+	headers http.Header
+	code    int
+	body    bytes.Buffer
+}
+
+func (writer *minimalResponseWriter) Header() http.Header {
+	if writer.headers == nil {
+		writer.headers = make(http.Header)
+	}
+	return writer.headers
+}
+
+func (writer *minimalResponseWriter) Write(data []byte) (int, error) {
+	return writer.body.Write(data)
+}
+
+func (writer *minimalResponseWriter) WriteHeader(statusCode int) {
+	writer.code = statusCode
+}
+
+type streamingHijackWriter struct {
+	minimalResponseWriter
+	flushed  bool
+	hijacked bool
+	conn     net.Conn
+	rw       *bufio.ReadWriter
+}
+
+func (writer *streamingHijackWriter) Flush() {
+	writer.flushed = true
+}
+
+func (writer *streamingHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	writer.hijacked = true
+	return writer.conn, writer.rw, nil
+}
+
+func TestStatusRecorderUnwrapFlushAndHijackDelegation(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+	defer func() { _ = serverConn.Close() }()
+
+	underlying := &streamingHijackWriter{
+		conn: serverConn,
+		rw:   bufio.NewReadWriter(bufio.NewReader(serverConn), bufio.NewWriter(serverConn)),
+	}
+	recorder := &recordingTransport{}
+	client := debugbundle.New(debugbundle.Config{ProjectToken: "dbundle_proj_test", Transport: recorder})
+
+	var unwrapped http.ResponseWriter
+	var hijackedConn net.Conn
+	var hijackErr error
+	var controllerFlushErr error
+	handler := Middleware(client, Options{})(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		if unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter }); ok {
+			unwrapped = unwrapper.Unwrap()
+		}
+		controller := http.NewResponseController(writer)
+		controllerFlushErr = controller.Flush()
+		hijackedConn, _, hijackErr = controller.Hijack()
+	}))
+
+	handler.ServeHTTP(underlying, httptest.NewRequest(http.MethodGet, "https://example.test/stream", nil))
+	if unwrapped != underlying {
+		t.Fatalf("expected Unwrap to return underlying writer, got %#v", unwrapped)
+	}
+	if controllerFlushErr != nil || !underlying.flushed {
+		t.Fatalf("expected Flush delegation to succeed, err=%v flushed=%t", controllerFlushErr, underlying.flushed)
+	}
+	if hijackErr != nil || !underlying.hijacked || hijackedConn != serverConn {
+		t.Fatalf("expected Hijack delegation to succeed, err=%v hijacked=%t", hijackErr, underlying.hijacked)
+	}
+
+	plain := &minimalResponseWriter{}
+	var plainHijackErr error
+	plainHandler := Middleware(client, Options{})(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.(http.Flusher).Flush()
+		_, _, plainHijackErr = writer.(http.Hijacker).Hijack()
+	}))
+	plainHandler.ServeHTTP(plain, httptest.NewRequest(http.MethodGet, "https://example.test/plain", nil))
+	if !errors.Is(plainHijackErr, http.ErrNotSupported) {
+		t.Fatalf("expected ErrNotSupported when underlying writer is not a Hijacker, got %v", plainHijackErr)
 	}
 }

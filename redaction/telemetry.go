@@ -13,20 +13,50 @@ import (
 	"unicode/utf8"
 )
 
-const maxTelemetryBytes = 256 * 1024
+const (
+	maxTelemetryBytes = 256 * 1024
+	// Bounded pre-redaction JSON ceiling accommodates worst-case JSON escaping
+	// (\u0000 = 6x) of a 256 KiB pre-scanned input so payloads that fit after
+	// redaction are not needlessly dropped before visiting.
+	maxPreRedactionEncodedBytes = 6 * maxTelemetryBytes
+)
 
 var ErrUnsafeTelemetry = errors.New("unsafe_input")
 var ErrTelemetryBudget = errors.New("budget_exceeded")
 
 var telemetryHeaders = regexp.MustCompile(`(?i)\b(Authorization|Proxy-Authorization|Cookie|Set-Cookie)\s*:\s*[^\r\n]*`)
-var telemetryBearer = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{6,}`)
-var telemetryToken = regexp.MustCompile(`\bdbundle_(?:proj|mem|sec|probe|agent|invite|org_invite|org_transfer)_[A-Za-z0-9_-]+\b`)
-var telemetryPem = regexp.MustCompile(`(?i)-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----`)
-var telemetryPemStart = regexp.MustCompile(`(?i)-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----`)
-var telemetryUrl = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"']+`)
+var telemetryBearer = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{4,}={0,2}`)
+var telemetryToken = regexp.MustCompile(`\bdbundle_(?:proj|mem|sec|probe|agent|invite|org_invite|org_transfer|whsec|asec)_[A-Za-z0-9_-]+\b`)
+
+type providerTokenRule struct {
+	prefix  string
+	alt     string
+	pattern *regexp.Regexp
+}
+
+var telemetryProviderTokens = []providerTokenRule{
+	{prefix: "eyJ", pattern: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)},
+	{prefix: "AKIA", alt: "ASIA", pattern: regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
+	{prefix: "_live_", alt: "_test_", pattern: regexp.MustCompile(`\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b`)},
+	{prefix: "whsec_", pattern: regexp.MustCompile(`\bwhsec_[0-9A-Za-z]{16,}\b`)},
+	{prefix: "gh", alt: "github_pat_", pattern: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b`)},
+	{prefix: "sk-proj-", alt: "sk-ant-", pattern: regexp.MustCompile(`\bsk-(?:proj-|ant-)[A-Za-z0-9_-]{20,}\b`)},
+	{prefix: "AIza", pattern: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
+	{prefix: "xox", pattern: regexp.MustCompile(`\bxox[bpears]-[0-9A-Za-z-]{10,}\b`)},
+	{prefix: "SG.", pattern: regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b`)},
+	{prefix: "sbp_", pattern: regexp.MustCompile(`\bsbp_[a-f0-9]{40}\b`)},
+	{prefix: "re_", pattern: regexp.MustCompile(`\bre_[A-Za-z0-9_]{20,}\b`)},
+	{prefix: "npm_", alt: "pypi-", pattern: regexp.MustCompile(`\b(?:npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{20,})\b`)},
+}
+var telemetryPem = regexp.MustCompile(`(?i)-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----`)
+var telemetryPemStart = regexp.MustCompile(`(?i)-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----`)
+var telemetryUrl = regexp.MustCompile(`(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|s?ftp|wss?)://[^\s<>"']+`)
 var telemetryCard = regexp.MustCompile(`(?:[0-9][ -]?){12,18}[0-9]`)
-var telemetryMalformed = regexp.MustCompile(`(?i)(?:password|token|secret|authorization|cookie)["']?\s*[:=]`)
+var telemetrySSN = regexp.MustCompile(`[0-9]{3}-[0-9]{2}-[0-9]{4}`)
+var telemetryGenericAssignment = regexp.MustCompile(`([A-Za-z0-9_.-]+)(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;]+)`)
+var telemetryMalformed = regexp.MustCompile(`(?i)(?:password|token|secret|authorization|cookie|api_key|apikey)["']?\s*[:=]`)
 var telemetryEscapedLabel = regexp.MustCompile(`(?i)(?:password|token|secret|authorization|cookie)%3[ad]`)
+var telemetryAcronym = regexp.MustCompile(`([A-Z]+)([A-Z][a-z])`)
 var telemetryCamel = regexp.MustCompile(`([a-z0-9])([A-Z])`)
 var telemetrySeparators = regexp.MustCompile(`[^a-z0-9]+`)
 
@@ -37,13 +67,10 @@ type TelemetryOptions struct {
 }
 
 type telemetryWork struct {
-	nodes         int
-	textBytes     int
-	fields        map[string]struct{}
-	exact         map[string]struct{}
-	extra         []*regexp.Regexp
-	exactPatterns []*regexp.Regexp
-	assignment    *regexp.Regexp
+	nodes     int
+	textBytes int
+	fields    map[string]struct{}
+	exact     map[string]struct{}
 }
 
 // ProtectTelemetry enforces mandatory credential rules in addition to caller fields.
@@ -67,10 +94,6 @@ func ProtectTelemetryWithOptions(value any, options TelemetryOptions) (protected
 	}
 	fields := map[string]struct{}{}
 	exact := map[string]struct{}{}
-	extra := make([]*regexp.Regexp, 0, len(options.AdditionalFields))
-	exactPatterns := make([]*regexp.Regexp, 0, len(options.ExactFields))
-	labels := append([]string{}, DefaultSensitiveFields...)
-	labels = append(labels, "client_secret", "x_api_key", "accessToken", "refreshToken", "privateKey", "referenceKey", "clientSecret")
 	for _, field := range DefaultSensitiveFields {
 		fields[canonicalKey(field)] = struct{}{}
 	}
@@ -81,39 +104,22 @@ func ProtectTelemetryWithOptions(value any, options TelemetryOptions) (protected
 		if canonical := canonicalKey(field); canonical != "" {
 			fields[canonical] = struct{}{}
 		}
-		// Compile each bounded caller rule once per operation, never per scalar.
-		// Keeping this local prevents cross-client policy sharing or an unbounded cache.
-		pattern, err := regexp.Compile(`(?i)\b(` + regexp.QuoteMeta(field) + `)\b(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;]+)`)
-		if err != nil {
-			return nil, ErrUnsafeTelemetry
-		}
-		extra = append(extra, pattern)
 	}
 	for _, field := range options.ExactFields {
 		if len(field) == 0 || len(field) > 64 || !utf8.ValidString(field) || strings.TrimSpace(field) == "" {
 			return nil, ErrUnsafeTelemetry
 		}
-		trimmed := strings.TrimSpace(field)
-		exact[asciiLower(trimmed)] = struct{}{}
-		pattern, err := regexp.Compile(`(?i)(` + regexp.QuoteMeta(trimmed) + `)(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;]+)`)
-		if err != nil {
-			return nil, ErrUnsafeTelemetry
-		}
-		exactPatterns = append(exactPatterns, pattern)
+		exact[asciiLower(strings.TrimSpace(field))] = struct{}{}
 	}
-	assignment := regexp.MustCompile(`(?i)\b(` + strings.Join(labels, "|") + `)\b(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;]+)`)
 	work := telemetryWork{
-		fields:        fields,
-		exact:         exact,
-		extra:         extra,
-		exactPatterns: exactPatterns,
-		assignment:    assignment,
+		fields: fields,
+		exact:  exact,
 	}
 	if err := checkTelemetryInput(value); err != nil {
 		return nil, err
 	}
 	encoded, err := json.Marshal(value)
-	if err != nil || len(encoded) > maxTelemetryBytes {
+	if err != nil || len(encoded) > maxPreRedactionEncodedBytes {
 		return nil, ErrUnsafeTelemetry
 	}
 	decoder := json.NewDecoder(bytes.NewReader(encoded))
@@ -152,17 +158,7 @@ func (work *telemetryWork) exactSensitiveKey(key string) bool {
 }
 
 func (work *telemetryWork) sensitiveKey(key string) bool {
-	parts := telemetrySeparators.Split(strings.ToLower(telemetryCamel.ReplaceAllString(strings.TrimSpace(key), "${1}_${2}")), -1)
-	for start := 0; start < len(parts); start++ {
-		combined := ""
-		for _, part := range parts[start:] {
-			combined += part
-			if _, found := work.fields[combined]; found {
-				return true
-			}
-		}
-	}
-	return false
+	return matchesSensitiveSegments(key, work.fields)
 }
 
 func (work *telemetryWork) visit(value any, depth int, structured bool) (any, error) {
@@ -305,59 +301,104 @@ func validCard(candidate string) bool {
 	return sum%10 == 0
 }
 
+func validSSN(candidate string) bool {
+	if len(candidate) != 11 {
+		return false
+	}
+	area := candidate[0:3]
+	group := candidate[4:6]
+	serial := candidate[7:11]
+	return area != "000" && area != "666" && area[0] != '9' && group != "00" && serial != "0000"
+}
+
 func (work *telemetryWork) scrubText(input string) string {
 	return work.scrubTextValue(input, true)
 }
 
 func (work *telemetryWork) scrubTextValue(input string, scanURLs bool) string {
-	if telemetryPemStart.MatchString(input) && !telemetryPem.MatchString(input) {
+	if strings.Contains(input, "-----") && telemetryPemStart.MatchString(input) && !telemetryPem.MatchString(input) {
 		return redactedMarker
 	}
 	output := input
-	if telemetryEscapedLabel.MatchString(output) {
+	if strings.Contains(output, "%3") && telemetryEscapedLabel.MatchString(output) {
 		decoded, err := url.PathUnescape(output)
 		if err != nil {
 			return redactedMarker
 		}
 		output = decoded
 	}
-	output = telemetryPem.ReplaceAllString(output, redactedMarker)
-	output = telemetryHeaders.ReplaceAllString(output, `${1}: [REDACTED]`)
-	output = telemetryBearer.ReplaceAllString(output, `${1} [REDACTED]`)
-	output = telemetryToken.ReplaceAllString(output, redactedMarker)
-	output = work.assignment.ReplaceAllString(output, `${1}${2}[REDACTED]`)
-	for _, pattern := range work.extra {
-		output = pattern.ReplaceAllString(output, `${1}${2}[REDACTED]`)
+	if strings.Contains(output, "-----") {
+		output = telemetryPem.ReplaceAllString(output, redactedMarker)
 	}
-	for _, pattern := range work.exactPatterns {
-		output = scrubExactAssignment(output, pattern)
+	if strings.ContainsRune(output, ':') {
+		output = telemetryHeaders.ReplaceAllString(output, `${1}: [REDACTED]`)
 	}
-	cardRanges := telemetryCard.FindAllStringIndex(output, -1)
-	for index := len(cardRanges) - 1; index >= 0; index-- {
-		start, end := cardRanges[index][0], cardRanges[index][1]
+	// Scrub URLs and database/broker connection strings before generic key:val assignment
+	// matching so scheme://token:secret@host preserves host/port context.
+	if scanURLs && strings.Contains(output, "://") {
+		output = telemetryUrl.ReplaceAllStringFunc(output, func(candidate string) string {
+			trimmed := strings.TrimRight(candidate, ").,;")
+			return work.scrubURL(trimmed) + candidate[len(trimmed):]
+		})
+	}
+	if strings.ContainsAny(output, " \t") {
+		output = telemetryBearer.ReplaceAllString(output, `${1} [REDACTED]`)
+	}
+	if strings.Contains(output, "dbundle_") {
+		output = telemetryToken.ReplaceAllString(output, redactedMarker)
+	}
+	for _, rule := range telemetryProviderTokens {
+		if strings.Contains(output, rule.prefix) || (rule.alt != "" && strings.Contains(output, rule.alt)) {
+			output = rule.pattern.ReplaceAllString(output, redactedMarker)
+		}
+	}
+	if strings.ContainsRune(output, '-') {
+		output = scrubBoundedMatches(output, telemetrySSN, validSSN)
+	}
+	if strings.ContainsAny(output, ":=") {
+		output = work.scrubAssignments(output)
+	}
+	if hasAtLeastDigits(output, 13) {
+		output = scrubBoundedMatches(output, telemetryCard, validCard)
+	}
+	return output
+}
+
+func hasAtLeastDigits(value string, minimum int) bool {
+	count := 0
+	for index := 0; index < len(value); index++ {
+		if value[index] >= '0' && value[index] <= '9' {
+			count++
+			if count >= minimum {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scrubBoundedMatches(input string, pattern *regexp.Regexp, validator func(string) bool) string {
+	ranges := pattern.FindAllStringIndex(input, -1)
+	output := input
+	for index := len(ranges) - 1; index >= 0; index-- {
+		start, end := ranges[index][0], ranges[index][1]
 		if (start > 0 && identifierByte(output[start-1])) || (end < len(output) && identifierByte(output[end])) {
 			continue
 		}
-		if validCard(output[start:end]) {
+		if validator(output[start:end]) {
 			output = output[:start] + redactedMarker + output[end:]
 		}
 	}
-	if !scanURLs {
-		return output
-	}
-	return telemetryUrl.ReplaceAllStringFunc(output, func(candidate string) string {
-		trimmed := strings.TrimRight(candidate, ").,;")
-		return work.scrubURL(trimmed) + candidate[len(trimmed):]
-	})
+	return output
 }
 
-func scrubExactAssignment(input string, pattern *regexp.Regexp) string {
+func (work *telemetryWork) scrubAssignments(input string) string {
 	var builder strings.Builder
 	offset := 0
 	lastWritten := 0
 	changed := false
 	for offset < len(input) {
-		match := pattern.FindStringSubmatchIndex(input[offset:])
+		match := telemetryGenericAssignment.FindStringSubmatchIndex(input[offset:])
 		if match == nil {
 			break
 		}
@@ -365,10 +406,15 @@ func scrubExactAssignment(input string, pattern *regexp.Regexp) string {
 		absKeyEnd := offset + match[3]
 		absSepEnd := offset + match[5]
 		absMatchEnd := offset + match[1]
-		// Go RE2 has no lookaround; enforce non-identifier [A-Za-z0-9_-] boundaries manually.
-		if (absKeyStart > 0 && identifierByte(input[absKeyStart-1])) ||
-			(absKeyEnd < len(input) && identifierByte(input[absKeyEnd])) {
-			offset = absKeyStart + 1
+		// Go RE2 has no lookaround; enforce non-identifier [A-Za-z0-9_.-] boundaries manually.
+		if (absKeyStart > 0 && assignmentIdentByte(input[absKeyStart-1])) || absKeyEnd-absKeyStart > 128 {
+			offset = absSepEnd
+			continue
+		}
+		lhs := input[absKeyStart:absKeyEnd]
+		rawVal := input[absSepEnd:absMatchEnd]
+		if isAlreadyRedactedValue(rawVal) || !(work.sensitiveKey(lhs) || work.exactSensitiveKey(lhs)) {
+			offset = absSepEnd
 			continue
 		}
 		builder.WriteString(input[lastWritten:absSepEnd])
@@ -384,6 +430,17 @@ func scrubExactAssignment(input string, pattern *regexp.Regexp) string {
 	return builder.String()
 }
 
+func isAlreadyRedactedValue(value string) bool {
+	return value == redactedMarker ||
+		value == `"`+redactedMarker+`"` ||
+		value == `'`+redactedMarker+`'` ||
+		value == "%5BREDACTED%5D"
+}
+
+func assignmentIdentByte(value byte) bool {
+	return identifierByte(value) || value == '.'
+}
+
 func identifierByte(value byte) bool {
 	return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' || value >= '0' && value <= '9' || value == '_' || value == '-'
 }
@@ -396,7 +453,8 @@ func (work *telemetryWork) scrubURL(raw string) string {
 	if parsed.User != nil {
 		parsed.User = url.User("REDACTED")
 	}
-	if parsed.Path == "" {
+	scheme := strings.ToLower(parsed.Scheme)
+	if parsed.Path == "" && (scheme == "http" || scheme == "https") {
 		parsed.Path = "/"
 	}
 	query := make([]string, 0)

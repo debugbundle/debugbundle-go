@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
-	"unicode"
 )
 
 const redactedMarker = "[REDACTED]"
@@ -56,7 +55,9 @@ func NewWithExactFields(fields []string, exactFields []string) *Redactor {
 	}
 	sensitive := map[string]struct{}{}
 	for _, field := range fields {
-		sensitive[strings.ToLower(strings.TrimSpace(field))] = struct{}{}
+		if canonical := canonicalKey(field); canonical != "" {
+			sensitive[canonical] = struct{}{}
+		}
 	}
 	exact := map[string]struct{}{}
 	for _, field := range exactFields {
@@ -240,9 +241,18 @@ func (redactor *Redactor) isSensitive(key string) bool {
 			return true
 		}
 	}
-	for _, segment := range splitSegments(trimmed) {
-		if _, exists := redactor.sensitive[segment]; exists {
-			return true
+	return matchesSensitiveSegments(trimmed, redactor.sensitive)
+}
+
+func matchesSensitiveSegments(key string, fields map[string]struct{}) bool {
+	segments := splitSegments(key)
+	for start := 0; start < len(segments); start++ {
+		combined := ""
+		for _, segment := range segments[start:] {
+			combined += segment
+			if _, exists := fields[combined]; exists {
+				return true
+			}
 		}
 	}
 	return false
@@ -273,24 +283,14 @@ func splitSegments(value string) []string {
 	if normalized == "" {
 		return nil
 	}
-	segments := make([]string, 0, 4)
-	current := strings.Builder{}
-	for index, runeValue := range normalized {
-		if index > 0 && unicode.IsUpper(runeValue) && current.Len() > 0 {
-			segments = append(segments, strings.ToLower(current.String()))
-			current.Reset()
+	normalized = telemetryAcronym.ReplaceAllString(normalized, "${1}_${2}")
+	normalized = telemetryCamel.ReplaceAllString(normalized, "${1}_${2}")
+	parts := telemetrySeparators.Split(strings.ToLower(normalized), -1)
+	segments := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			segments = append(segments, part)
 		}
-		if unicode.IsLetter(runeValue) || unicode.IsDigit(runeValue) {
-			current.WriteRune(runeValue)
-			continue
-		}
-		if current.Len() > 0 {
-			segments = append(segments, strings.ToLower(current.String()))
-			current.Reset()
-		}
-	}
-	if current.Len() > 0 {
-		segments = append(segments, strings.ToLower(current.String()))
 	}
 	return segments
 }

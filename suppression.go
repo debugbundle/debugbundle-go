@@ -1,15 +1,16 @@
 package debugbundle
 
 import (
+	"container/list"
 	"sync"
 	"time"
 )
 
 const (
-	suppressionWindow = 30 * time.Second
-	loopWindow        = 2 * time.Second
-	loopThreshold     = 10
-	resetAfterSilence = 60 * time.Second
+	suppressionWindow    = 30 * time.Second
+	loopWindow           = 2 * time.Second
+	loopThreshold        = 10
+	resetAfterSilence    = 60 * time.Second
 	maxSuppressionStates = 2_048
 )
 
@@ -23,6 +24,7 @@ type suppressionAggregate struct {
 }
 
 type suppressionState struct {
+	fingerprint     string
 	windowStarted   time.Time
 	firstSeen       time.Time
 	lastSeen        time.Time
@@ -31,54 +33,97 @@ type suppressionState struct {
 	loopMode        bool
 	recentSeen      []time.Time
 	lastAggregateAt time.Time
+	lruElem         *list.Element
 }
 
 type suppressionTracker struct {
 	mu                sync.Mutex
 	states            map[string]*suppressionState
+	order             *list.List
+	maxStates         int
 	overflowCount     int
 	overflowFirstSeen time.Time
 	overflowLastSeen  time.Time
 }
 
 func newSuppressionTracker() *suppressionTracker {
-	return &suppressionTracker{states: map[string]*suppressionState{}}
+	return newSuppressionTrackerWithLimit(maxSuppressionStates)
+}
+
+func newSuppressionTrackerWithLimit(limit int) *suppressionTracker {
+	if limit <= 0 {
+		limit = maxSuppressionStates
+	}
+	return &suppressionTracker{
+		states:    map[string]*suppressionState{},
+		order:     list.New(),
+		maxStates: limit,
+	}
 }
 
 func (tracker *suppressionTracker) ShouldCapture(fingerprint string, now time.Time) bool {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
 
-	state := tracker.states[fingerprint]
-	if state == nil && len(tracker.states) >= maxSuppressionStates {
-		if tracker.overflowCount == 0 {
-			tracker.overflowFirstSeen = now
-		}
-		tracker.overflowCount++
-		tracker.overflowLastSeen = now
-		return false
+	if tracker.order == nil {
+		tracker.order = list.New()
 	}
-	if state == nil || now.Sub(state.lastSeen) > resetAfterSilence {
+	limit := tracker.maxStates
+	if limit <= 0 {
+		limit = maxSuppressionStates
+	}
+
+	state := tracker.states[fingerprint]
+	if state == nil {
+		for len(tracker.states) >= limit {
+			oldest := tracker.order.Front()
+			if oldest == nil {
+				break
+			}
+			evicted := tracker.order.Remove(oldest).(*suppressionState)
+			delete(tracker.states, evicted.fingerprint)
+			if evicted.suppressed > 0 {
+				tracker.recordEvictedOverflowLocked(evicted)
+			}
+		}
 		state = &suppressionState{
+			fingerprint:   fingerprint,
 			windowStarted: now,
 			firstSeen:     now,
 			recentSeen:    make([]time.Time, 0, loopThreshold+1),
 		}
+		state.lruElem = tracker.order.PushBack(state)
 		tracker.states[fingerprint] = state
+	} else {
+		tracker.order.MoveToBack(state.lruElem)
+		if now.Sub(state.lastSeen) > resetAfterSilence {
+			state.windowStarted = now
+			state.firstSeen = now
+			state.delivered = 0
+			state.suppressed = 0
+			state.loopMode = false
+			state.recentSeen = make([]time.Time, 0, loopThreshold+1)
+			state.lastAggregateAt = time.Time{}
+		}
 	}
 
 	if now.Sub(state.windowStarted) > suppressionWindow {
 		state.windowStarted = now
 		state.delivered = 0
-		state.loopMode = false
-		state.recentSeen = state.recentSeen[:0]
+		if !state.loopMode {
+			state.recentSeen = state.recentSeen[:0]
+		}
 	}
 
 	state.lastSeen = now
-	state.recentSeen = append(state.recentSeen, now)
-	state.recentSeen = pruneRecent(state.recentSeen, now.Add(-loopWindow))
-	if len(state.recentSeen) > loopThreshold {
-		state.loopMode = true
+	if !state.loopMode {
+		state.recentSeen = append(state.recentSeen, now)
+		state.recentSeen = pruneRecent(state.recentSeen, now.Add(-loopWindow))
+		if len(state.recentSeen) > loopThreshold {
+			state.loopMode = true
+			// Release timestamp slice once loop suppression activates so storms stay O(1) memory.
+			state.recentSeen = nil
+		}
 	}
 
 	if !state.loopMode && state.delivered < 3 {
@@ -90,6 +135,16 @@ func (tracker *suppressionTracker) ShouldCapture(fingerprint string, now time.Ti
 	return false
 }
 
+func (tracker *suppressionTracker) recordEvictedOverflowLocked(evicted *suppressionState) {
+	if tracker.overflowCount == 0 || evicted.firstSeen.Before(tracker.overflowFirstSeen) {
+		tracker.overflowFirstSeen = evicted.firstSeen
+	}
+	if tracker.overflowCount == 0 || evicted.lastSeen.After(tracker.overflowLastSeen) {
+		tracker.overflowLastSeen = evicted.lastSeen
+	}
+	tracker.overflowCount += evicted.suppressed
+}
+
 func (tracker *suppressionTracker) PendingAggregates(now time.Time) []suppressionAggregate {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
@@ -97,6 +152,9 @@ func (tracker *suppressionTracker) PendingAggregates(now time.Time) []suppressio
 	aggregates := make([]suppressionAggregate, 0)
 	for fingerprint, state := range tracker.states {
 		if now.Sub(state.lastSeen) > resetAfterSilence {
+			if state.lruElem != nil && tracker.order != nil {
+				tracker.order.Remove(state.lruElem)
+			}
 			delete(tracker.states, fingerprint)
 			continue
 		}

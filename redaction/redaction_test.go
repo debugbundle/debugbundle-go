@@ -98,3 +98,38 @@ func TestRedactExactFieldsPreservesCompoundSiblings(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactAcronymCamelCaseAndMultiSegmentSensitiveKeys(t *testing.T) {
+	redactor := New(nil)
+	result := redactor.Redact(map[string]any{
+		"DBPassword":        "SYNTHETIC_SECRET",
+		"JWTToken":          "SYNTHETIC_SECRET",
+		"HTTPAuthorization": "SYNTHETIC_SECRET",
+		"SSLPrivateKey":     "SYNTHETIC_SECRET",
+		"apiKey":            "SYNTHETIC_SECRET",
+		"APIKey":            "SYNTHETIC_SECRET",
+		"referenceKey":      "SYNTHETIC_SECRET",
+		"cardNumber":        "SYNTHETIC_SECRET",
+		"sessionId":         "SYNTHETIC_SECRET",
+		"status":            500,
+	}).(map[string]any)
+
+	for _, key := range []string{
+		"DBPassword",
+		"JWTToken",
+		"HTTPAuthorization",
+		"SSLPrivateKey",
+		"apiKey",
+		"APIKey",
+		"referenceKey",
+		"cardNumber",
+		"sessionId",
+	} {
+		if result[key] != redactedMarker {
+			t.Fatalf("expected %q to be redacted, got %#v", key, result[key])
+		}
+	}
+	if result["status"] != int64(500) {
+		t.Fatalf("expected safe status field preserved, got %#v", result["status"])
+	}
+}
